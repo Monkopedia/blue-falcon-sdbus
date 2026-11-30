@@ -47,7 +47,16 @@ The `release.yml` workflow will:
 
 1. Verify the tag matches `gradle.properties` `version=`.
 2. Verify `CHANGELOG.md` has a dated entry for the version.
-3. Generate the POM this release is about to publish and run
+3. Run `./gradlew :engine:build` and
+   `:integration-tests:linkDebugTestLinuxX64` on the tagged commit — the
+   same two commands `build.yml` runs on `main`. This compiles all three
+   targets and runs the unit tests on jvm and linuxX64 (jvm results may be
+   restored from the Gradle build cache for identical inputs). The unit
+   tests are not run on linuxArm64 here; that happens in `arm64-tests.yml`
+   on push/PR, not on a tag. Steps 1–3 are the `verify` job; everything below is the
+   `publish` job, which `needs:` it. None of this replaces the hardware
+   runs in the checklist above.
+4. Generate the POM this release is about to publish and run
    `.github/scripts/check-release-docs.sh` against it. That gate fails the
    release — before anything is uploaded — if README's Install coordinate,
    its "This table describes **x.y.z**" sentence, or any row of its
@@ -56,9 +65,9 @@ The `release.yml` workflow will:
    `@Test` functions in `:integration-tests`. So the README's release-scoped
    claims have to be updated to name the version you are tagging, in the
    commit you tag.
-4. Publish the engine artifact to Maven Central via
+5. Publish the engine artifact to Maven Central via
    `com.vanniktech.maven.publish`.
-5. Create a GitHub Release for the tag whose body is the CHANGELOG
+6. Create a GitHub Release for the tag whose body is the CHANGELOG
    section for this version, with the Maven coordinates prepended.
 
 If any gate fails, the tag remains but nothing publishes. Fix the issue

@@ -6,13 +6,18 @@ on:
       - 'v*'
 
 jobs:
-  publish:
+  # Verify the tagged tree before anything publishes.
+  # `./gradlew :engine:publishToMavenCentral` pulls in no test or check tasks,
+  # and `build.yml` never runs on a tag push (`on: push: branches: [main]`),
+  # so without this job nothing on the tag path compiles or tests the tree
+  # that is about to be published.
+  verify:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write  # so GITHUB_TOKEN can create a GitHub Release
     steps:
       - uses: actions/checkout@v4
 
+      # The two string gates run first so they fail fast, before the
+      # ~2 minutes of compiling below.
       - name: Verify tag matches gradle.properties version
         run: |
           set -euo pipefail
@@ -47,13 +52,49 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # Deliberately the same two commands `build.yml` runs, so "green on the
+      # tag" means exactly what "green on main" already means. This compiles
+      # all three targets and runs the unit tests on jvm and linuxX64; jvm test
+      # results may be restored from the Gradle build cache for identical
+      # inputs. The unit tests do not run on linuxArm64 here — that happens in
+      # `arm64-tests.yml` on push/PR, not on a tag. None of this replaces the
+      # hardware runs in RELEASING.md's checklist.
+      - name: Build engine (compile all targets; unit tests on jvm + linuxX64)
+        run: ./gradlew :engine:build
+
+      - name: Link integration-tests binary (linuxX64)
+        run: ./gradlew :integration-tests:linkDebugTestLinuxX64
+
+  publish:
+    # The gate: without this line the job below runs regardless of whether
+    # anything compiled.
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # so GITHUB_TOKEN can create a GitHub Release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install libsystemd-dev
+        run: sudo apt-get update && sudo apt-get install -y libsystemd-dev
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       # The README's compatibility table and Install coordinate are scoped to
       # one release (see the "This table describes **x.y.z**" sentence in
       # README.md). Their authority is the POM published for that release, so
       # generate the very POM this run is about to upload and compare against
       # it. Both steps run BEFORE publishing and neither carries
       # `continue-on-error`: a wrong README fails the release rather than
-      # shipping with it.
+      # shipping with it. They live in this job, not in `verify`, so the POM
+      # they check is generated in the same workspace that then uploads it.
       - name: Generate the release POM
         run: ./gradlew :engine:generatePomFileForJvmPublication
 
