@@ -47,11 +47,14 @@ The `release.yml` workflow will:
 
 1. Verify the tag matches `gradle.properties` `version=`.
 2. Verify `CHANGELOG.md` has a dated entry for the version.
-3. Run `./gradlew :engine:build` (compile + unit tests, all targets) and
+3. Run `./gradlew :engine:build` and
    `:integration-tests:linkDebugTestLinuxX64` on the tagged commit — the
-   same two commands `build.yml` runs on `main`. Steps 1–3 are the
-   `verify` job; everything below is the `publish` job, which `needs:` it.
-   This is compile + unit tests only; it does not replace the hardware
+   same two commands `build.yml` runs on `main`. This compiles all three
+   targets and runs the unit tests on jvm and linuxX64 (jvm results may be
+   restored from the Gradle build cache for identical inputs). The unit
+   tests are not run on linuxArm64 here; that happens in `arm64-tests.yml`
+   on push/PR, not on a tag. Steps 1–3 are the `verify` job; everything below is the
+   `publish` job, which `needs:` it. None of this replaces the hardware
    runs in the checklist above.
 4. Generate the POM this release is about to publish and run
    `.github/scripts/check-release-docs.sh` against it. That gate fails the

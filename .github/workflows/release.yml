@@ -6,20 +6,18 @@ on:
       - 'v*'
 
 jobs:
-  # SPIKE (#31, half A): this job did not exist. `release.yml` used to be a
-  # single `publish` job whose only gates were two string comparisons, and
-  # `./gradlew :engine:publishToMavenCentral` pulls in *zero* test or check
-  # tasks (measured: 67 tasks in that graph, 0 of them test/check; positive
-  # control — `:engine:build` has 4). `build.yml` is never triggered by a tag
-  # push (`on: push: branches: [main]`), so nothing on the tag path compiles
-  # or tests the tree that is about to be published.
+  # Verify the tagged tree before anything publishes.
+  # `./gradlew :engine:publishToMavenCentral` pulls in no test or check tasks,
+  # and `build.yml` never runs on a tag push (`on: push: branches: [main]`),
+  # so without this job nothing on the tag path compiles or tests the tree
+  # that is about to be published.
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # The two pre-existing string gates move here so they still fail fast,
-      # before the ~2 minutes of compiling below.
+      # The two string gates run first so they fail fast, before the
+      # ~2 minutes of compiling below.
       - name: Verify tag matches gradle.properties version
         run: |
           set -euo pipefail
@@ -55,18 +53,21 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       # Deliberately the same two commands `build.yml` runs, so "green on the
-      # tag" means exactly what "green on main" already means. This is the
-      # whole of the added coverage — and see the PR body for why that may be
-      # less than it sounds.
-      - name: Build engine (compile + unit tests, linuxX64 + linuxArm64 + jvm)
+      # tag" means exactly what "green on main" already means. This compiles
+      # all three targets and runs the unit tests on jvm and linuxX64; jvm test
+      # results may be restored from the Gradle build cache for identical
+      # inputs. The unit tests do not run on linuxArm64 here — that happens in
+      # `arm64-tests.yml` on push/PR, not on a tag. None of this replaces the
+      # hardware runs in RELEASING.md's checklist.
+      - name: Build engine (compile all targets; unit tests on jvm + linuxX64)
         run: ./gradlew :engine:build
 
       - name: Link integration-tests binary (linuxX64)
         run: ./gradlew :integration-tests:linkDebugTestLinuxX64
 
   publish:
-    # SPIKE (#31, half A): the gate. Without this line the job below runs
-    # regardless of whether anything compiled.
+    # The gate: without this line the job below runs regardless of whether
+    # anything compiled.
     needs: verify
     runs-on: ubuntu-latest
     permissions:

@@ -1,21 +1,16 @@
-# SPIKE (#31, half B): `linuxArm64` is published as a peer of `linuxX64` and
-# `jvm`, is compiled on every push, and is *executed nowhere*. Measured on
-# `main` @ cf0557b: `:engine:build`'s task graph contains
-# `compileTestKotlinLinuxArm64` but neither `linkDebugTestLinuxArm64` nor
-# `linuxArm64Test`, so the arm64 test code is compiled to a klib and then
-# neither linked nor run. `grep -ric arm .github/workflows/build.yml` returns
-# 1, and that single hit is a step *name* ("Build engine (linuxX64 +
-# linuxArm64)") — a label describing coverage, not coverage.
+# `linuxArm64` is published as a peer of `linuxX64` and `jvm`, but
+# `:engine:build` only compiles its test code (`compileTestKotlinLinuxArm64`);
+# it never links (`linkDebugTestLinuxArm64`) or runs (`linuxArm64Test`) it.
+# This workflow links and executes it.
 #
-# Shape adapted from sdbus-kotlin's `.github/workflows/arm-build-test.yaml`
-# (read from its origin/main; that repo was not modified): cross-link the
-# native test binary on an x86 runner, hand it to a native `ubuntu-24.04-arm`
+# Shape adapted from sdbus-kotlin's `.github/workflows/arm-build-test.yaml`:
+# cross-link the native test binary on an x86 runner, hand it to a native `ubuntu-24.04-arm`
 # runner as an artifact, and execute it there. No QEMU, no self-hosted
 # machine, no new hardware.
 #
-# This file is the ENTIRETY of half B. It is deliberately a new workflow
-# rather than extra jobs in `build.yml` so that half B can be taken or dropped
-# by adding or deleting one file.
+# Kept as its own workflow rather than extra jobs in `build.yml` so it can be
+# dropped by deleting one file. It does not run on tag pushes, so
+# `release.yml` does not execute linuxArm64 code.
 name: linuxArm64 Tests
 
 on:
@@ -106,8 +101,7 @@ jobs:
           name: engine-linuxarm64-test-${{ github.run_id }}
           path: arm64-test
 
-      # This is the step that did not exist anywhere in this repo: the first
-      # time any linuxArm64 code from this project is executed.
+      # The only place this project executes linuxArm64 code.
       - name: Run engine linuxArm64 unit tests
         run: |
           set -euxo pipefail
