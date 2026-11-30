@@ -43,8 +43,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * Linux BlueZ engine for Blue Falcon, implemented on top of sdbus-kotlin.
@@ -70,12 +75,13 @@ class SdbusEngine internal constructor(
     private val autoDiscoverAllServicesAndCharacteristics: Boolean =
         config.autoDiscoverAllServicesAndCharacteristics
     private val adapterName: String = config.adapterName
+    private val registerDefaultPairingAgent: Boolean = config.registerDefaultPairingAgent
 
     override val scope: CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private val _peripherals = MutableStateFlow<Set<BluetoothPeripheral>>(emptySet())
-    override val peripherals: StateFlow<Set<BluetoothPeripheral>> = _peripherals.asStateFlow()
+    private val registry = PeripheralRegistry()
+    override val peripherals: StateFlow<Set<BluetoothPeripheral>> = registry.peripherals
 
     private val _managerState = MutableStateFlow(BluetoothManagerState.Ready)
     override val managerState: StateFlow<BluetoothManagerState> = _managerState.asStateFlow()
@@ -96,18 +102,84 @@ class SdbusEngine internal constructor(
     private lateinit var adapterProxy: Adapter1Proxy
     private lateinit var objectManagerProxy: ObjectManagerProxy
 
-    private val knownPeripherals = mutableMapOf<ObjectPath, SdbusPeripheral>()
+    private val agentPath = ObjectPath("/com/monkopedia/bluefalcon/agent")
+
+    /**
+     * Non-null exactly while BlueZ holds our agent: set by [registerAgent]
+     * after `RegisterAgent` returns, cleared by [unregisterAgent]. Tracked
+     * rather than inferred from [registerDefaultPairingAgent], because
+     * registration is allowed to fail. Volatile because it is written on
+     * [scope] and read on the shutdown scope.
+     */
+    @Volatile
+    private var registeredAgentManager: AgentManager1Proxy? = null
+
     private val connectedDevices = mutableMapOf<ObjectPath, ConnectedDevice>()
     private var scanJob: Job? = null
 
-    private class ConnectedDevice(
-        val proxy: Device1Proxy,
-        val observationScope: Job,
-    )
+    @OptIn(ExperimentalAtomicApi::class)
+    private inner class ConnectedDevice(val proxy: Device1Proxy) {
+        /**
+         * Parent of every coroutine tied to this connection: the property
+         * observers and each characteristic's notify collector.
+         */
+        val observationScope =
+            CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext.job))
+
+        /**
+         * Characteristics with a notify session on this connection, or null
+         * once it is closed. Swapped atomically, since both the caller's
+         * coroutine and the Connected watcher change it; compareAndSet is by
+         * identity, which matters because characteristics compare equal by path.
+         */
+        private val notifying = AtomicReference<List<SdbusCharacteristic>?>(emptyList())
+
+        /** Records [char]'s session; false if this connection has already closed. */
+        fun track(char: SdbusCharacteristic): Boolean =
+            updateNotifying { it?.plus(char) } != null
+
+        fun untrack(char: SdbusCharacteristic) {
+            updateNotifying { list -> list?.filterNot { it === char } }
+        }
+
+        /**
+         * Ends every notify session on this connection without a StopNotify
+         * round-trip. The device is gone or going, so StopNotify may fail, and
+         * a session that outlives its connection double-emits once notify is
+         * re-enabled after a reconnect, or leaves a held instance reading
+         * isNotifying == true so re-enabling it is a silent no-op.
+         */
+        fun endNotifySessions() = endNotifySessionsAndSet(emptyList())
+
+        fun close() {
+            endNotifySessionsAndSet(null)
+            observationScope.cancel()
+        }
+
+        private fun endNotifySessionsAndSet(next: List<SdbusCharacteristic>?) {
+            updateNotifying { it?.let { next } }?.forEach { it.endNotifySession() }
+        }
+
+        /** Applies [f] atomically; returns the list it replaced. */
+        private inline fun updateNotifying(
+            f: (List<SdbusCharacteristic>?) -> List<SdbusCharacteristic>?,
+        ): List<SdbusCharacteristic>? {
+            while (true) {
+                val current = notifying.load()
+                if (notifying.compareAndSet(current, f(current))) return current
+            }
+        }
+    }
 
     private val initJob = scope.launch {
         // Wait for any previous instance's event loop to fully shut down
-        // before opening a new D-Bus connection on this process.
+        // before starting a new one on this process. Note that this does NOT
+        // serialise the connection open: `connection` above is a property
+        // initializer, so the new system bus connection is already open by the
+        // time this join runs. Two Connection objects coexisting is fine; two
+        // event loops racing over a shutting-down bus is not, and that is what
+        // this wait covers — proxy creation, startEventLoop() and agent
+        // registration all happen after it.
         pendingShutdown?.join()
         pendingShutdown = null
 
@@ -116,11 +188,12 @@ class SdbusEngine internal constructor(
             createProxy(connection, bluezService, ObjectPath("/"))
         )
         connection.startEventLoop()
-        registerAgent()
+        if (registerDefaultPairingAgent) {
+            registerAgent()
+        }
     }
 
     private fun registerAgent() {
-        val agentPath = ObjectPath("/com/monkopedia/bluefalcon/agent")
         val agent = NoInputNoOutputAgent(createObject(connection, agentPath))
         agent.register()
         val agentManager = AgentManager1Proxy(
@@ -129,11 +202,40 @@ class SdbusEngine internal constructor(
         scope.launch {
             try {
                 agentManager.registerAgent(agentPath, "NoInputNoOutput")
+                // Recorded here rather than after requestDefaultAgent: once
+                // RegisterAgent has returned, BlueZ holds the agent, and
+                // destroy() has to give it back even if the default-agent
+                // request below fails.
+                registeredAgentManager = agentManager
                 agentManager.requestDefaultAgent(agentPath)
                 logger?.info("Registered NoInputNoOutput pairing agent")
             } catch (e: Exception) {
                 logger?.error("Failed to register pairing agent: ${e.message}", e)
             }
+        }
+    }
+
+    /**
+     * Hands the pairing agent back to BlueZ if — and only if — a
+     * `RegisterAgent` call actually succeeded. Runs on the shutdown scope
+     * *before* `stopEventLoop()`, since the reply needs the event loop.
+     *
+     * Failures are caught and logged, matching how [registerAgent] treats
+     * the symmetric failure: teardown is best-effort and must not throw.
+     * The timeout is there because [destroy] leaves this job behind as
+     * `pendingShutdown`, which the *next* engine's init joins — a wedged
+     * D-Bus reply here would otherwise stall the next construction.
+     */
+    private suspend fun unregisterAgent() {
+        val agentManager = registeredAgentManager ?: return
+        registeredAgentManager = null
+        try {
+            withTimeoutOrNull(AGENT_UNREGISTER_TIMEOUT_MS) {
+                agentManager.unregisterAgent(agentPath)
+                logger?.info("Unregistered NoInputNoOutput pairing agent")
+            } ?: logger?.error("Timed out unregistering pairing agent")
+        } catch (e: Exception) {
+            logger?.error("Failed to unregister pairing agent: ${e.message}", e)
         }
     }
 
@@ -175,6 +277,10 @@ class SdbusEngine internal constructor(
     }
 
     override suspend fun stopScanning() {
+        // Every method that touches adapterProxy / objectManagerProxy must
+        // await init first: they are `lateinit`, populated by initJob, and the
+        // constructor returns before initJob runs.
+        initJob.join()
         logger?.info("Scan stopped")
         isScanning = false
         try {
@@ -185,8 +291,7 @@ class SdbusEngine internal constructor(
     }
 
     override fun clearPeripherals() {
-        _peripherals.value = emptySet()
-        knownPeripherals.clear()
+        registry.clear()
     }
 
     // ---- Connection ----
@@ -196,11 +301,12 @@ class SdbusEngine internal constructor(
         val impl = peripheral.asSdbus()
         logger?.info("Connecting to ${impl.uuid}")
 
-        connectedDevices.remove(impl.objectPath)?.observationScope?.cancel()
+        connectedDevices.remove(impl.objectPath)?.close()
 
         val deviceProxy = Device1Proxy(createProxy(connection, bluezService, impl.objectPath))
-        val observationScope = observeDeviceProperties(impl, deviceProxy)
-        connectedDevices[impl.objectPath] = ConnectedDevice(deviceProxy, observationScope)
+        val device = ConnectedDevice(deviceProxy)
+        observeDeviceProperties(impl, device)
+        connectedDevices[impl.objectPath] = device
 
         var attempt = 0
         while (true) {
@@ -213,7 +319,7 @@ class SdbusEngine internal constructor(
                 if (retryAfter == null) {
                     // Give up: drop the observation scope we just installed so a
                     // subsequent connect() starts from a clean slate, then rethrow.
-                    connectedDevices.remove(impl.objectPath)?.observationScope?.cancel()
+                    connectedDevices.remove(impl.objectPath)?.close()
                     throw t
                 }
                 logger?.debug("connect attempt $attempt failed (${t.message}); retrying in $retryAfter")
@@ -229,7 +335,7 @@ class SdbusEngine internal constructor(
         withContext(NonCancellable) {
             try {
                 val device = connectedDevices.remove(impl.objectPath)
-                device?.observationScope?.cancel()
+                device?.close()
                 device?.proxy?.disconnect()
             } catch (e: Exception) {
                 logger?.error("Disconnect failed: ${e.message}", e)
@@ -250,7 +356,7 @@ class SdbusEngine internal constructor(
 
     override fun retrievePeripheral(identifier: String): BluetoothPeripheral? {
         val devPath = ObjectPath("${adapterPath.value}/dev_${identifier.replace(":", "_")}")
-        return knownPeripherals[devPath]
+        return registry[devPath]
     }
 
     override fun requestConnectionPriority(
@@ -266,6 +372,10 @@ class SdbusEngine internal constructor(
         peripheral: BluetoothPeripheral,
         serviceUUIDs: List<Uuid>,
     ) {
+        // See stopScanning(): objectManagerProxy is only valid after init.
+        // Without this join a pre-init call is swallowed by resolveGattObjects'
+        // catch and leaves the peripheral with zero services.
+        initJob.join()
         resolveGattObjects(peripheral.asSdbus())
     }
 
@@ -338,8 +448,12 @@ class SdbusEngine internal constructor(
         enable: Boolean,
     ) {
         val charProxy = charProxy(char)
+        val device = connectedDevices[peripheral.asSdbus().objectPath]
         if (enable && !char.isNotifying) {
-            val job = scope.launch {
+            // Run the collector on its connection's scope so it ends with the
+            // connection. A device this engine did not connect has no
+            // connection to belong to and keeps the engine scope.
+            val job = (device?.observationScope ?: scope).launch {
                 charProxy.valueProperty.changes().collect { value ->
                     val bytes = value.toUByteArray().asByteArray()
                     char.emitNotification(bytes)
@@ -348,14 +462,31 @@ class SdbusEngine internal constructor(
                     )
                 }
             }
+            try {
+                charProxy.startNotify()
+            } catch (e: Throwable) {
+                // The collector above is already running. Cancel it here: it
+                // is not yet reachable through char._notifyJob, and the
+                // disable branch below is guarded on isNotifying, which is
+                // still false — so nothing else can ever cancel it. Leaving
+                // it stranded would also double-emit, because a retry
+                // launches a second collector on the same characteristic.
+                job.cancel()
+                throw e
+            }
+            // Assign both together only once StartNotify has succeeded, so
+            // _notifyJob and _isNotifying agree in every outcome.
             char._notifyJob = job
-            charProxy.startNotify()
             char._isNotifying = true
+            // The connection may have been closed (e.g. by disconnect()) while
+            // StartNotify was in flight, cancelling the collector before this
+            // session could be tracked. End it here exactly as close() would
+            // have, without a StopNotify.
+            if (device?.track(char) == false) char.endNotifySession()
         } else if (!enable && char.isNotifying) {
             charProxy.stopNotify()
-            char._isNotifying = false
-            char._notifyJob?.cancel()
-            char._notifyJob = null
+            char.endNotifySession()
+            device?.untrack(char)
         }
     }
 
@@ -428,6 +559,8 @@ class SdbusEngine internal constructor(
     }
 
     override suspend fun removeBond(peripheral: BluetoothPeripheral) {
+        // See stopScanning(): adapterProxy is only valid after init.
+        initJob.join()
         val impl = peripheral.asSdbus()
         adapterProxy.removeDevice(impl.objectPath)
     }
@@ -435,22 +568,29 @@ class SdbusEngine internal constructor(
     // ---- Lifecycle ----
 
     /**
-     * Stops scanning, cancels all connections, and shuts down the D-Bus event loop.
+     * Stops scanning, cancels all connections, hands the pairing agent back
+     * to BlueZ if one was registered, and shuts down the D-Bus event loop.
      *
      * Not part of [BlueFalconEngine], but exposed so tests and long-running
      * applications can cleanly release the system bus connection. A new
      * [SdbusEngine] constructed after destroy() will wait for the previous
-     * event loop to stop before opening its own.
+     * event loop to stop before starting its own. Its D-Bus connection is
+     * opened eagerly in the constructor, so the two connections can briefly
+     * overlap; only the event loops are serialised.
      */
     fun destroy() {
         isScanning = false
         scanJob?.cancel()
         scanJob = null
-        connectedDevices.values.forEach { it.observationScope.cancel() }
+        connectedDevices.values.forEach { it.close() }
         connectedDevices.clear()
         // stopEventLoop() suspends; fire-and-forget on its own scope so
         // destroy() can return. The next engine instance awaits this.
+        // The agent is handed back first, while the event loop that
+        // carries the reply is still running, and on this scope rather
+        // than `scope` so the cancel() below doesn't kill it.
         pendingShutdown = CoroutineScope(Dispatchers.Default).launch {
+            unregisterAgent()
             connection.stopEventLoop()
         }
         scope.cancel()
@@ -497,17 +637,28 @@ class SdbusEngine internal constructor(
     private fun handleDeviceFound(path: ObjectPath, properties: Map<PropertyName, Variant>) {
         if (!path.value.startsWith(adapterPath.value)) return
 
-        val peripheral = knownPeripherals.getOrPut(path) { SdbusPeripheral(path) }
+        val peripheral = registry.getOrCreate(path)
         properties[PropertyName("Name")]?.let { peripheral._name = it.get<String>() }
         properties[PropertyName("RSSI")]?.let { peripheral.rssi = it.get<Short>().toFloat() }
 
-        _peripherals.value = _peripherals.value + peripheral
+        registry.publish(peripheral)
     }
 
     private fun observeDeviceProperties(
         peripheral: SdbusPeripheral,
-        deviceProxy: Device1Proxy,
-    ): Job = scope.launch {
+        device: ConnectedDevice,
+    ) = device.observationScope.launch {
+        val deviceProxy = device.proxy
+        launch {
+            // The engine scopes a notify session to one connection, as on
+            // Android and iOS, so a remote disconnect ends ours and the app
+            // re-enables after reconnecting. This is the engine's choice, not
+            // BlueZ's: BlueZ keeps its sessions across a disconnect and re-arms
+            // them on reconnect.
+            deviceProxy.connectedProperty.changes().collect { connected ->
+                if (!connected) device.endNotifySessions()
+            }
+        }
         launch {
             deviceProxy.servicesResolvedProperty.changes().collect { resolved ->
                 if (resolved && autoDiscoverAllServicesAndCharacteristics) {
@@ -575,6 +726,13 @@ class SdbusEngine internal constructor(
 
     private companion object {
         private var pendingShutdown: Job? = null
+
+        /**
+         * Upper bound on the `UnregisterAgent` round-trip during [destroy].
+         * Generous for a local daemon call, short enough that a wedged
+         * bluetoothd can't stall the next engine's construction.
+         */
+        private const val AGENT_UNREGISTER_TIMEOUT_MS = 5_000L
     }
 }
 
